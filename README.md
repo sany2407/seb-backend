@@ -36,6 +36,7 @@ paste the `access_token` from signup/signin, then try endpoints live.
 | POST | `/api/splits/compute` | pure preview, no DB |
 | GET/PUT | `/api/splits/:year/:month` | load / save split per month-year |
 | GET/POST | `/api/payments` | POST rolls up `bill.paid` + status |
+| PATCH | `/api/payments/:id` | edit a payment and recalculate bill paid total + status |
 | POST | `/api/uploads/sign` | signed params for direct browser → Cloudinary upload |
 | GET/POST | `/api/attachments` | store Cloudinary URL + metadata |
 | DELETE | `/api/attachments/:id` | |

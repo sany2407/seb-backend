@@ -37,6 +37,34 @@ const billSchema = z.object({
   })).optional(),
 }).refine((v) => v.mainCurr >= v.mainPrev, { message: "mainCurr must be >= mainPrev", path: ["mainCurr"] });
 
+const billUpdateSchema = z.object({
+  status: z.enum(["Pending", "Paid", "Partial", "Overdue"]).optional(),
+  paid: z.number().nonnegative().optional(),
+  paymentMethod: z.string().nullable().optional(),
+  paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  billNo: z.string().min(1).optional(),
+  billDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  notes: z.string().optional(),
+  amount: z.number().positive().optional(),
+  mainPrev: z.number().nonnegative().optional(),
+  mainCurr: z.number().nonnegative().optional(),
+  method: z.enum(["usage", "equal", "percentage"]).optional(),
+  periodStart: z.string().regex(/^\d{4}-\d{2}$/).nullable().optional(),
+  periodEnd: z.string().regex(/^\d{4}-\d{2}$/).nullable().optional(),
+  unitPrice: z.number().nonnegative().optional(),
+  splits: z.array(z.object({
+    id: z.string().uuid(),
+    homeName: z.string().min(1),
+    units: z.number().nonnegative(),
+    percent: z.number().nonnegative(),
+    amount: z.number().nonnegative(),
+  })).optional(),
+}).refine((v) => v.mainPrev === undefined || v.mainCurr === undefined || v.mainCurr >= v.mainPrev, {
+  message: "mainCurr must be >= mainPrev",
+  path: ["mainCurr"],
+});
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** FK-safe: only real home UUIDs are stored; anything else becomes the COMMON (null) row. */
 const toHomeId = (id: string) => (id === "COMMON" || !UUID_RE.test(id) ? null : id);
@@ -247,7 +275,7 @@ router.post("/", validate(billSchema), asyncHandler(async (req, res) => {
  * /api/bills/{id}:
  *   patch:
  *     tags: [Bills]
- *     summary: Update bill status / payment fields
+ *     summary: Update bill details and split breakdown
  *     security: [{ bearerAuth: [] }]
  *     parameters:
  *       - in: path
@@ -265,6 +293,28 @@ router.post("/", validate(billSchema), asyncHandler(async (req, res) => {
  *               paymentMethod: { type: string }
  *               paymentDate: { type: string, format: date }
  *               notes: { type: string }
+ *               amount: { type: number, description: "When changing the total, include the complete splits array; split amounts must sum to the total." }
+ *               mainPrev: { type: number }
+ *               mainCurr: { type: number }
+ *               method: { type: string, enum: [usage, equal, percentage] }
+ *               billNo: { type: string }
+ *               billDate: { type: string, format: date, nullable: true }
+ *               dueDate: { type: string, format: date, nullable: true }
+ *               periodStart: { type: string, nullable: true }
+ *               periodEnd: { type: string, nullable: true }
+ *               unitPrice: { type: number }
+ *               splits:
+ *                 type: array
+ *                 description: "Complete existing split list; each amount must sum to amount."
+ *                 items:
+ *                   type: object
+ *                   required: [id, homeName, units, percent, amount]
+ *                   properties:
+ *                     id: { type: string, format: uuid }
+ *                     homeName: { type: string }
+ *                     units: { type: number }
+ *                     percent: { type: number }
+ *                     amount: { type: number }
  *     responses:
  *       200:
  *         description: Updated
@@ -277,14 +327,79 @@ router.post("/", validate(billSchema), asyncHandler(async (req, res) => {
  *       401: { $ref: '#/components/responses/Unauthorized' }
  *       404: { $ref: '#/components/responses/NotFound' }
  */
-router.patch("/:id", asyncHandler(async (req, res) => {
-  const allowed = ["status", "paid", "paymentMethod", "paymentDate", "notes", "billNo", "billDate", "dueDate"];
-  const map: Record<string, string> = { paymentMethod: "payment_method", paymentDate: "payment_date", billNo: "bill_no", billDate: "bill_date", dueDate: "due_date" };
+router.patch("/:id", validate(billUpdateSchema), asyncHandler(async (req, res) => {
+  const b = req.body as z.infer<typeof billUpdateSchema>;
+  const d = db();
+  const ownerId = uid(req);
+  const { data: current, error: readError } = await d.from("eb_bills").select("*").eq("id", req.params.id).eq("owner_id", ownerId).maybeSingle();
+  if (readError) throw Object.assign(new Error(readError.message), { status: 500 });
+  if (!current) throw Object.assign(new Error("Bill not found"), { status: 404 });
+
+  const { data: currentSplits, error: splitReadError } = await d.from("bill_splits").select("*").eq("bill_id", current.id);
+  if (splitReadError) throw Object.assign(new Error(splitReadError.message), { status: 500 });
+  const nextAmount = b.amount ?? Number(current.amount);
+  const paid = b.paid ?? Number(current.paid ?? 0);
+  if (nextAmount < paid) throw Object.assign(new Error("Bill total cannot be lower than the amount already paid"), { status: 400 });
+  if (b.amount !== undefined && !b.splits) {
+    throw Object.assign(new Error("Include the full splits array when changing the bill total"), { status: 400 });
+  }
+
+  let nextSplits = currentSplits ?? [];
+  if (b.splits) {
+    const oldById = new Map(nextSplits.map((row) => [row.id, row]));
+    if (b.splits.length !== nextSplits.length || b.splits.some((row) => !oldById.has(row.id))) {
+      throw Object.assign(new Error("Edit all existing split rows; split membership cannot be changed here"), { status: 400 });
+    }
+    const sum = b.splits.reduce((total, row) => total + row.amount, 0);
+    if (Math.abs(sum - nextAmount) > 0.02) {
+      throw Object.assign(new Error(`Split amounts must add up to the bill (off by ₹${(nextAmount - sum).toFixed(2)})`), { status: 400 });
+    }
+    exactify(b.splits, nextAmount);
+    nextSplits = b.splits.map((row) => ({ ...oldById.get(row.id), ...row }));
+  }
+
   const patch: Record<string, unknown> = {};
-  for (const k of allowed) if (req.body[k] !== undefined) patch[map[k] ?? k] = req.body[k];
-  const { data, error } = await db().from("eb_bills").update(patch).eq("id", req.params.id).eq("owner_id", uid(req)).select().maybeSingle();
+  if (b.status !== undefined) patch.status = b.status;
+  if (b.paid !== undefined) patch.paid = b.paid;
+  if (b.paymentMethod !== undefined) patch.payment_method = b.paymentMethod;
+  if (b.paymentDate !== undefined) patch.payment_date = b.paymentDate;
+  if (b.billNo !== undefined) patch.bill_no = b.billNo;
+  if (b.billDate !== undefined) patch.bill_date = b.billDate;
+  if (b.dueDate !== undefined) patch.due_date = b.dueDate;
+  if (b.notes !== undefined) patch.notes = b.notes;
+  if (b.amount !== undefined) {
+    patch.amount = b.amount;
+    if (b.status === undefined) patch.status = paid >= b.amount ? "Paid" : paid > 0 ? "Partial" : current.status === "Overdue" ? "Overdue" : "Pending";
+  }
+  if (b.mainPrev !== undefined) patch.main_prev = b.mainPrev;
+  if (b.mainCurr !== undefined) patch.main_curr = b.mainCurr;
+  if (b.mainPrev !== undefined || b.mainCurr !== undefined) {
+    const mainPrev = b.mainPrev ?? Number(current.main_prev);
+    const mainCurr = b.mainCurr ?? Number(current.main_curr);
+    if (mainCurr < mainPrev) throw Object.assign(new Error("Main current reading must be greater than or equal to previous reading"), { status: 400 });
+    patch.main_units = Math.round((mainCurr - mainPrev) * 100) / 100;
+  }
+  if (b.method !== undefined) patch.method = b.method;
+  if (b.periodStart !== undefined) patch.period_start = b.periodStart;
+  if (b.periodEnd !== undefined) patch.period_end = b.periodEnd;
+  if (b.unitPrice !== undefined) patch.unit_price = b.unitPrice;
+  if (b.splits) {
+    const common = nextSplits.find((row) => row.home_id === null);
+    patch.common_units = common?.units ?? 0;
+    patch.common_amount = common?.amount ?? 0;
+  }
+
+  const { data, error } = await d.from("eb_bills").update(patch).eq("id", req.params.id).eq("owner_id", ownerId).select().maybeSingle();
   if (error) throw Object.assign(new Error(error.message), { status: 400 });
   if (!data) throw Object.assign(new Error("Bill not found"), { status: 404 });
+  if (b.splits) {
+    for (const row of nextSplits) {
+      const { error: updateSplitError } = await d.from("bill_splits").update({
+        home_name: row.homeName, units: row.units, percent: row.percent, amount: row.amount,
+      }).eq("id", row.id).eq("bill_id", current.id);
+      if (updateSplitError) throw Object.assign(new Error(updateSplitError.message), { status: 500 });
+    }
+  }
   res.json({ bill: data });
 }));
 

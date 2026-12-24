@@ -15,6 +15,12 @@ const paySchema = z.object({
   ref: z.string().optional(),
   screenshotUrl: z.string().url().optional(),
 });
+const paymentUpdateSchema = z.object({
+  amount: z.number().positive().optional(),
+  paidAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  method: z.string().nullable().optional(),
+  ref: z.string().nullable().optional(),
+}).refine((body) => Object.keys(body).length > 0, { message: "Provide at least one payment field to update" });
 
 /**
  * @openapi
@@ -100,6 +106,64 @@ router.post("/", validate(paySchema), asyncHandler(async (req, res) => {
   const status = paid >= total ? "Paid" : paid > 0 ? "Partial" : "Pending";
   await d.from("eb_bills").update({ paid, status }).eq("id", b.billId);
   res.status(201).json({ paid, outstanding: Math.max(0, total - paid), status });
+}));
+
+/**
+ * @openapi
+ * /api/payments/{id}:
+ *   patch:
+ *     tags: [Payments]
+ *     summary: Edit a recorded payment and recalculate its bill
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               amount: { type: number, exclusiveMinimum: 0 }
+ *               paidAt: { type: string, format: date }
+ *               method: { type: string, nullable: true }
+ *               ref: { type: string, nullable: true }
+ *     responses:
+ *       200: { description: Payment and bill totals updated }
+ *       400: { $ref: '#/components/responses/BadRequest' }
+ *       401: { $ref: '#/components/responses/Unauthorized' }
+ *       404: { $ref: '#/components/responses/NotFound' }
+ */
+router.patch("/:id", validate(paymentUpdateSchema), asyncHandler(async (req, res) => {
+  const b = req.body as z.infer<typeof paymentUpdateSchema>;
+  const d = db();
+  const ownerId = uid(req);
+  const { data: current, error: readError } = await d.from("payments").select("id, bill_id").eq("id", req.params.id).eq("owner_id", ownerId).maybeSingle();
+  if (readError) throw Object.assign(new Error(readError.message), { status: 500 });
+  if (!current) throw Object.assign(new Error("Payment not found"), { status: 404 });
+  const { data: bill, error: billError } = await d.from("eb_bills").select("id, amount").eq("id", current.bill_id).eq("owner_id", ownerId).maybeSingle();
+  if (billError) throw Object.assign(new Error(billError.message), { status: 500 });
+  if (!bill) throw Object.assign(new Error("Bill not found"), { status: 404 });
+
+  const patch: Record<string, unknown> = {};
+  if (b.amount !== undefined) patch.amount = b.amount;
+  if (b.paidAt !== undefined) patch.paid_at = b.paidAt;
+  if (b.method !== undefined) patch.method = b.method;
+  if (b.ref !== undefined) patch.ref = b.ref;
+  const { data: payment, error } = await d.from("payments").update(patch).eq("id", current.id).eq("owner_id", ownerId).select().single();
+  if (error) throw Object.assign(new Error(error.message), { status: 400 });
+
+  const { data: rows, error: sumError } = await d.from("payments").select("amount").eq("bill_id", bill.id).eq("owner_id", ownerId);
+  if (sumError) throw Object.assign(new Error(sumError.message), { status: 500 });
+  const paid = (rows ?? []).reduce((sum, row) => sum + Number(row.amount), 0);
+  const total = Number(bill.amount);
+  const status = paid >= total ? "Paid" : paid > 0 ? "Partial" : "Pending";
+  const { error: billUpdateError } = await d.from("eb_bills").update({ paid, status }).eq("id", bill.id).eq("owner_id", ownerId);
+  if (billUpdateError) throw Object.assign(new Error(billUpdateError.message), { status: 500 });
+  res.json({ payment, paid, outstanding: Math.max(0, total - paid), status });
 }));
 
 const attachSchema = z.object({
