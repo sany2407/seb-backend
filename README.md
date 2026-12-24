@@ -30,6 +30,7 @@ paste the `access_token` from signup/signin, then try endpoints live.
 | PATCH/DELETE | `/api/homes/:id` | |
 | GET/POST | `/api/meters` | |
 | GET/POST | `/api/readings` | upsert on `(meter_id, month_key)`; `curr>=prev` unless `meterReset` |
+| PATCH | `/api/readings/:id` | edit a saved reading; validates meter ownership and recalculates units |
 | GET/POST | `/api/bills` | POST computes splits server-side |
 | GET/PATCH | `/api/bills/:id` | bill + splits + payments + attachments |
 | POST | `/api/splits/compute` | pure preview, no DB |
